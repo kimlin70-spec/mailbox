@@ -45,6 +45,14 @@ class CalendarResult:
     total: int = 0      # PC에 기록된 전체 일정 수
 
 
+# 이 PC 의 시간대. None 이면 Windows 설정을 따른다 (시험에서만 바꾼다).
+LOCAL_TZ = None
+
+
+def _to_local(dt: datetime) -> datetime:
+    return dt.astimezone(LOCAL_TZ)
+
+
 def _iso(dt: datetime | None) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if dt else ""
 
@@ -100,7 +108,7 @@ def _event_from(ref: ews.CalendarRef, det: ews.CalendarDetail | None) -> dict:
 
 def _local(iso: str) -> datetime | None:
     dt = _from_iso(iso)
-    return dt.astimezone() if dt else None
+    return _to_local(dt) if dt else None
 
 
 def _all_day_dates(ev: dict) -> tuple[date, date]:
@@ -200,9 +208,9 @@ def render_month(month: str, events: list[dict]) -> str:
 def render_upcoming(events: list[dict], window_start: datetime, window_end: datetime,
                     fetched_at: datetime) -> str:
     out = ["# 다가오는 일정", "",
-           "- 기간: %s ~ %s" % (_day_label(window_start.astimezone().date()),
-                               _day_label((window_end - timedelta(seconds=1)).astimezone().date())),
-           "- 받은 시각: %s" % fetched_at.astimezone().strftime("%Y-%m-%d %H:%M"),
+           "- 기간: %s ~ %s" % (_day_label(_to_local(window_start).date()),
+                               _day_label(_to_local(window_end - timedelta(seconds=1)).date())),
+           "- 받은 시각: %s" % _to_local(fetched_at).strftime("%Y-%m-%d %H:%M"),
            "- 일정 수: %d" % len(events),
            "- 상세 내용(본문·참석자)은 같은 폴더의 YYYY-MM.md 파일에 있습니다.", ""]
     day = None
@@ -324,7 +332,7 @@ def _load_state(path: str) -> dict:
 
 def window(weeks: int, now: datetime | None = None) -> tuple[datetime, datetime]:
     """(오늘 0시, 오늘 0시 + N주) — 이 PC의 현지 시간 기준."""
-    now = (now or datetime.now(timezone.utc)).astimezone()
+    now = _to_local(now or datetime.now(timezone.utc))
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     return start, start + timedelta(weeks=weeks)
 

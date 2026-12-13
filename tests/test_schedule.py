@@ -1,8 +1,7 @@
 import glob
 import json
 import os
-import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -14,11 +13,7 @@ NOW = datetime(2026, 12, 14, 5, 0, tzinfo=timezone.utc)  # 마다가스카르 �
 
 @pytest.fixture(autouse=True)
 def madagascar_time(monkeypatch):
-    monkeypatch.setenv("TZ", "EAT-3")
-    time.tzset()
-    yield
-    monkeypatch.delenv("TZ")
-    time.tzset()
+    monkeypatch.setattr(schedule, "LOCAL_TZ", timezone(timedelta(hours=3)))
 
 
 @pytest.fixture
