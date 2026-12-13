@@ -28,6 +28,7 @@ STATE_FILE = "일정목록.json"
 OUT_DIR = "일정"
 ICS_FILE = "회사일정.ics"
 UPCOMING_FILE = "다가오는일정.md"
+WIDGET_FILE = "위젯일정.json"   # 바탕화면 위젯(VerseDesk)이 읽는 파일
 BATCH = 10
 MAX_WEEKS = 26
 _WEEKDAYS = "월화수목금토일"
@@ -371,6 +372,47 @@ def render_ics(events: list[dict], stamp: datetime) -> str:
     return "\r\n".join(folded) + "\r\n"
 
 
+# ---------------------------------------------------------------- 위젯용 JSON
+
+def render_widget(events: list[dict], window_start: datetime, window_end: datetime,
+                  generated_at: datetime) -> str:
+    """바탕화면 위젯용: 앞으로의 일정 (취소 제외), 제목·시간·장소·내 일정 여부만.
+
+    종일 일정의 start/end 는 현지 0시 (end 는 끝난 다음 날 0시). range_end 는 마지막 날 (포함).
+    """
+    def stamp(dt: datetime) -> str:
+        return _to_local(dt).isoformat(timespec="seconds")
+
+    items = []
+    for ev in sorted(events, key=_sort_key):
+        if not ev["start"] or ev["cancelled"]:
+            continue
+        if ev["all_day"]:
+            first, last = _all_day_dates(ev)
+            tz = _to_local(window_start).tzinfo
+            start = datetime(first.year, first.month, first.day, tzinfo=tz)
+            end = datetime(last.year, last.month, last.day, tzinfo=tz)
+        else:
+            start = _from_iso(ev["start"])
+            end = _from_iso(ev["end"]) if ev["end"] else start
+        items.append({
+            "uid": ev["uid"],
+            "title": _scrub(ev["subject"]) or "(제목 없음)",
+            "start": stamp(start),
+            "end": stamp(end),
+            "all_day": bool(ev["all_day"]),
+            "location": _scrub(ev["location"]),
+            "mine": ev.get("_class") == MINE,
+        })
+    data = {
+        "generated_at": stamp(generated_at),
+        "range_start": _to_local(window_start).date().isoformat(),
+        "range_end": _to_local(window_end - timedelta(seconds=1)).date().isoformat(),
+        "events": items,
+    }
+    return json.dumps(data, ensure_ascii=False, indent=1) + "\n"
+
+
 # ---------------------------------------------------------------- 실행
 
 def _write(path: str, text: str, newline: str = "") -> None:
@@ -487,6 +529,7 @@ def run_calendar(client: ews.EwsClient, base_dir: str, weeks: int, on_progress=N
     _write(os.path.join(out_dir, ICS_FILE), render_ics(events, now))
     upcoming = [ev for ev in events if (ev["end"] or ev["start"]) > win_start_iso and ev["start"] < _iso(win_end)]
     _write(os.path.join(out_dir, UPCOMING_FILE), render_upcoming(upcoming, win_start, win_end, now))
+    _write(os.path.join(out_dir, WIDGET_FILE), render_widget(upcoming, win_start, win_end, now), newline="\n")
     months: dict[str, list[dict]] = {}
     for ev in events:
         d = _event_day(ev)

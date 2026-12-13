@@ -194,3 +194,31 @@ def test_runs_after_mail_backup_on_same_connection(server, tmp_path):
     assert backup.run_backup(c, base).saved == 1
     assert schedule.run_calendar(c, base, weeks=2, now=NOW).in_range == 4
     assert set(mb.operations) <= set(ews.ALLOWED_OPERATIONS)
+
+
+def test_widget_json(server, tmp_path):
+    mb, url = server
+    fill(mb)
+    mb.add_event("T1", "Teams 회의 https://teams.microsoft.com/l/x", "2026-12-18T06:00:00Z",
+                 "2026-12-18T07:00:00Z", location="Salle B, tel +261 34 12 345 67",
+                 required=[("김민수", "kim@ambatovy.mg")], body="비밀 본문")
+    base = str(tmp_path)
+    schedule.run_calendar(client(url), base, weeks=4, now=NOW)
+    path = os.path.join(base, "일정", "위젯일정.json")
+    assert not os.path.exists(path + ".part")
+    data = json.load(open(path, encoding="utf-8"))
+    assert data["generated_at"] == "2026-12-14T08:00:00+03:00"
+    assert (data["range_start"], data["range_end"]) == ("2026-12-14", "2027-01-10")
+    ev = {e["uid"]: e for e in data["events"]}
+    assert len(ev) == 6 and "UID-C1" not in ev                   # 취소 제외, 참고 포함
+    assert set(ev["UID-E1"]) == {"uid", "title", "start", "end", "all_day", "location", "mine"}
+    assert ev["UID-E1"] == {"uid": "UID-E1", "title": "보일러 점검 회의", "start": "2026-12-15T09:00:00+03:00",
+                            "end": "2026-12-15T10:00:00+03:00", "all_day": False, "location": "7400 회의실",
+                            "mine": True}
+    assert ev["UID-WEEKLY-20261216T050000Z"]["mine"] is False
+    assert ev["UID-A1"]["all_day"] is True
+    assert (ev["UID-A1"]["start"], ev["UID-A1"]["end"]) == ("2026-12-25T00:00:00+03:00", "2026-12-26T00:00:00+03:00")
+    assert ev["UID-T1"]["title"] == "Teams 회의" and ev["UID-T1"]["location"] == "Salle B, tel"
+    raw = open(path, encoding="utf-8").read()
+    for absent in ("teams.microsoft.com", "345", "비밀 본문", "Élodie", "kim@", "점검 일정"):
+        assert absent not in raw
