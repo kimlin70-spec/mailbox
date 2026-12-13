@@ -40,8 +40,9 @@ def test_result_lines_include_calendar(monkeypatch, tmp_path):
     assert app.cal_chk.instate(["disabled"])
     p = backup.Progress(saved=3, skipped=10)
     t = textcopy.TextResult(threads=5, written=2)
-    app.finish("done", (p, t, schedule.CalendarResult(weeks=4, in_range=7, new=2, changed=1, removed=1)))
-    assert "일정: 앞으로 4주 7개 (새로 2 · 바뀜 1 · 취소·삭제 1)" in app.detail_var.get()
+    app.finish("done", (p, t, schedule.CalendarResult(weeks=4, in_range=7, mine=5, reference=2,
+                                                                new=2, changed=1, removed=1)))
+    assert "일정: 앞으로 4주 7개 (내 일정 5 · 참고 2) · 새로 2 · 바뀜 1 · 취소·삭제 1" in app.detail_var.get()
     app.finish("done", (p, t, ews.EwsError("ErrorAccessDenied")))
     assert "일정: 받지 못했습니다." in app.detail_var.get() and "ErrorAccessDenied" in app.detail_var.get()
     assert "메일: 새로 저장 3통" in app.detail_var.get()

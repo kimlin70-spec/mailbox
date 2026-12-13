@@ -311,6 +311,25 @@ def my_addresses(entries: list[dict]) -> set[str]:
             if e["path"].startswith(sent_root) and "@" in _address(e["from"])}
 
 
+def my_sender_lines(base_dir: str) -> list[str]:
+    """보낸편지함 메일의 보낸사람 ('이름 <주소>'). 이미 만든 색인에서만 읽는다."""
+    path = os.path.join(base_dir, "상태", CACHE_FILE)
+    sent_root = os.path.join("원본", "보낸편지함") + os.sep
+    found: dict[str, None] = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    e = json.loads(line)
+                    if e["path"].startswith(sent_root) and e["from"]:
+                        found[e["from"]] = None
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+    except OSError:
+        pass
+    return list(found)
+
+
 def my_role(entry: dict, mine: set[str]) -> str:
     """이 메일에서 나의 위치: 내가 보냄 / 받는사람 / 참조 / 기타(단체 주소·숨은참조 등)."""
     if not mine:

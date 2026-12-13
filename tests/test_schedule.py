@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from mailbackup import backup, ews, schedule
+from mailbackup import backup, ews, schedule, textcopy
 from tests import fake_ews
 
 NOW = datetime(2026, 12, 14, 5, 0, tzinfo=timezone.utc)  # 마다가스카르 시간 08:00 (월)
@@ -30,11 +30,12 @@ def client(url):
 
 def fill(mb):
     mb.add_event("E1", "보일러 점검 회의", "2026-12-15T06:00:00Z", "2026-12-15T07:00:00Z",
-                 location="7400 회의실", required=[("Élodie Dupont", "elodie@ambatovy.mg")],
+                 location="7400 회의실", required=[("Élodie Dupont", "elodie@ambatovy.mg"), ("김민수", "kim@ambatovy.mg")],
                  optional=[("John", "john@ambatovy.mg")], body="안건:\n1. 점검 일정\n2. 인원; 장비, 기타")
     for i, day in enumerate(("2026-12-16", "2026-12-23", "2026-12-30")):
         mb.add_event("R%d" % i, "주간 회의", day + "T05:00:00Z", day + "T05:30:00Z", uid="UID-WEEKLY",
-                     item_type="Occurrence", rid=day + "T05:00:00Z", response="Accept")
+                     item_type="Occurrence", rid=day + "T05:00:00Z", response="Accept",
+                     required=[("7400 Team", "team7400@ambatovy.mg")])    # 그룹 주소로만 초대
     mb.add_event("A1", "Fête nationale", "2026-12-24T21:00:00Z", "2026-12-25T21:00:00Z", all_day=True,
                  busy="Free", organizer=None, response="Organizer")
     mb.add_event("C1", "취소된 교육", "2026-12-17T10:00:00Z", "2026-12-17T11:00:00Z", cancelled=True)
@@ -53,7 +54,9 @@ def test_calendar_export(server, tmp_path):
     fill(mb)
     base = str(tmp_path)
     res = schedule.run_calendar(client(url), base, weeks=4, now=NOW)
-    assert (res.in_range, res.new, res.changed, res.removed, res.failed) == (6, 6, 0, 0, 0)
+    # 취소된 일정은 빼고 5개: 내 일정 2 (참석자에 내 주소, 내가 만든 일정), 참고 3 (그룹 초대 반복 일정)
+    assert (res.in_range, res.mine, res.reference, res.new, res.changed, res.removed, res.failed) == \
+        (5, 2, 3, 5, 0, 0, 0)
 
     # 읽기 요청만 보냈다
     assert set(mb.operations) <= set(ews.ALLOWED_OPERATIONS)
@@ -62,32 +65,55 @@ def test_calendar_export(server, tmp_path):
     assert raw.startswith("BEGIN:VCALENDAR\r\n") and raw.endswith("END:VCALENDAR\r\n")
     assert all(len(line.encode("utf-8")) <= 75 for line in raw.split("\r\n"))
     assert "METHOD:PUBLISH" in ics
-    assert ics.count("BEGIN:VEVENT") == 6
+    assert ics.count("BEGIN:VEVENT") == 2                          # [내 일정]만
     assert "UID:UID-E1\r\n" in ics
-    for day in ("20261216", "20261223", "20261230"):
-        assert "UID:UID-WEEKLY-%sT050000Z\r\n" % day in ics       # 반복 일정은 날짜별 고정 UID
+    assert "UID-WEEKLY" not in ics and "취소된 교육" not in ics
     assert "DTSTART:20261215T060000Z" in ics
     assert "DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226" in ics  # 종일 일정은 현지 날짜
-    assert "TRANSP:TRANSPARENT" in ics
-    assert "STATUS:CANCELLED" in ics
     assert "SUMMARY:보일러 점검 회의" in ics and "LOCATION:7400 회의실" in ics
-    assert "2. 인원\\; 장비\\, 기타" in ics                         # 특수문자 처리
-    assert "ORGANIZER" not in ics and "ATTENDEE" not in ics       # 초대로 오인되지 않게
+    for absent in ("ORGANIZER", "ATTENDEE", "DESCRIPTION", "Élodie", "점검 일정", "TRANSP", "STATUS"):
+        assert absent not in ics                                   # 제목·시간·장소만
     assert "먼 일정" not in ics and "지난 일정" not in ics
 
     up = open(os.path.join(base, "일정", "다가오는일정.md"), encoding="utf-8").read()
-    assert "## 2026-12-15 (화)" in up and "- 09:00~10:00 보일러 점검 회의 — 7400 회의실" in up
-    assert "## 2026-12-25 (금)" in up and "종일 Fête nationale" in up
-    assert "[취소] 취소된 교육" in up
+    assert "## 2026-12-15 (화)" in up and "- [내 일정] 09:00~10:00 보일러 점검 회의 — 7400 회의실" in up
+    assert "- [참고] 08:00~08:30 주간 회의" in up
+    assert "## 2026-12-25 (금)" in up and "[내 일정] 종일 Fête nationale" in up
+    assert "일정 수: 5 (내 일정 2 · 참고 3)" in up
+    assert "취소된 교육" not in up
     assert up.index("보일러 점검 회의") < up.index("주간 회의") < up.index("Fête nationale")
 
     month = open(os.path.join(base, "일정", "2026-12.md"), encoding="utf-8").read()
-    assert "### 09:00~10:00 보일러 점검 회의" in month
-    assert "- 필수 참석자: Élodie Dupont <elodie@ambatovy.mg>" in month
+    assert "### [내 일정] 09:00~10:00 보일러 점검 회의" in month
+    assert "### [참고] 08:00~08:30 주간 회의" in month
+    assert "- 필수 참석자: Élodie Dupont <elodie@ambatovy.mg>; 김민수 <kim@ambatovy.mg>" in month
     assert "- 선택 참석자: John <john@ambatovy.mg>" in month
     assert "1. 점검 일정" in month
     assert "- 상태: 내 응답: 수락 · 반복 일정" in month
-    assert "취소됨" in month
+    assert "취소된 교육" not in month
+
+
+def test_my_name_from_sent_mail_and_ics_scrubbing(server, tmp_path):
+    mb, url = server
+    base = str(tmp_path)
+    # 보낸편지함 메일로 내 주소·이름을 안다 (로그인 아이디와 주소가 달라도)
+    mb.add("sentitems", "S1", "보냄", "Kim Minsu <minsu.kim@ambatovy.mg>", "2026-12-10T08:00:00Z", "<s1@x>")
+    c = client(url)                       # 아이디 kim ≠ 주소 minsu.kim
+    backup.run_backup(c, base)
+    textcopy.run_textcopy(base)
+    mb.add_event("M1", "Revue https://x.example/a", "2026-12-15T06:00:00Z", "2026-12-15T07:00:00Z",
+                 location="Microsoft Teams https://teams.microsoft.com/l/meetup-join/abc; +261 34 12 345 67",
+                 required=[("Kim Minsu", "minsu.kim@ambatovy.mg")], body="Tel 034 12 345 67")
+    mb.add_event("M2", "이름만 있는 초대", "2026-12-16T06:00:00Z", "2026-12-16T07:00:00Z",
+                 required=[("Kim Minsu", "/o=ExchangeLabs/ou=x/cn=kim")])   # 내부 주소 → 이름으로 판단
+    mb.add_event("G1", "전체 안전교육", "2026-12-17T06:00:00Z", "2026-12-17T07:00:00Z",
+                 required=[("All Staff", "allstaff@ambatovy.mg")])
+    res = schedule.run_calendar(c, base, weeks=4, now=NOW)
+    assert (res.mine, res.reference, res.me_known) == (2, 1, True)
+    _, ics = ics_events(base)
+    assert "SUMMARY:Revue\r\n" in ics and "LOCATION:Microsoft Teams\r\n" in ics
+    assert "teams.microsoft.com" not in ics and "345" not in ics and "x.example" not in ics
+    assert "이름만 있는 초대" in ics and "전체 안전교육" not in ics
 
 
 def test_same_uid_every_run_and_changes(server, tmp_path):
@@ -132,9 +158,9 @@ def test_old_server_without_recurrence_id(server, tmp_path):
     fill(mb)
     mb.reject_fields = {"calendar:RecurrenceId"}
     res = schedule.run_calendar(client(url), str(tmp_path), weeks=4, now=NOW)
-    assert res.in_range == 6 and res.failed == 0
-    _, ics = ics_events(str(tmp_path))
-    assert "UID:UID-WEEKLY-20261216T050000Z" in ics            # 시작 시각으로 대신 구분
+    assert res.in_range == 5 and res.failed == 0
+    saved = json.load(open(os.path.join(str(tmp_path), "상태", "일정목록.json"), encoding="utf-8"))["events"]
+    assert "UID-WEEKLY-20261216T050000Z" in saved              # 시작 시각으로 대신 구분
 
 
 def test_detail_failure_keeps_basic_info(server, tmp_path):
@@ -143,7 +169,7 @@ def test_detail_failure_keeps_basic_info(server, tmp_path):
     [e for e in mb.calendar if e["id"] == "E1"][0]["error"] = "ErrorItemCorrupt"
     base = str(tmp_path)
     res = schedule.run_calendar(client(url), base, weeks=4, now=NOW)
-    assert res.failed == 1 and res.in_range == 6
+    assert res.failed == 1 and res.in_range == 5
     month = open(os.path.join(base, "일정", "2026-12.md"), encoding="utf-8").read()
     assert "보일러 점검 회의" in month and "상세 내용을 받지 못함" in month
 
@@ -154,7 +180,7 @@ def test_log_has_no_event_content(server, tmp_path):
     base = str(tmp_path)
     schedule.run_calendar(client(url), base, weeks=4, now=NOW, logger=backup.setup_logging(base))
     text = "".join(open(f, encoding="utf-8").read() for f in glob.glob(os.path.join(base, "로그", "*.log")))
-    assert "일정: 앞으로 4주 6개" in text
+    assert "일정: 앞으로 4주 5개" in text
     for secret in ("보일러", "회의", "Élodie", "7400", "pw"):
         assert secret not in text
 
@@ -166,5 +192,5 @@ def test_runs_after_mail_backup_on_same_connection(server, tmp_path):
     c = client(url)
     base = str(tmp_path)
     assert backup.run_backup(c, base).saved == 1
-    assert schedule.run_calendar(c, base, weeks=2, now=NOW).in_range == 5
+    assert schedule.run_calendar(c, base, weeks=2, now=NOW).in_range == 4
     assert set(mb.operations) <= set(ews.ALLOWED_OPERATIONS)

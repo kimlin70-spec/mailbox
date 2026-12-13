@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
-from . import cleaner, ews
+from . import cleaner, ews, textcopy
 from .ews import Stopped
 
 STATE_FILE = "일정목록.json"
@@ -40,7 +40,10 @@ class CalendarResult:
     in_range: int = 0   # 이번에 받은 범위의 일정 수
     new: int = 0
     changed: int = 0
-    removed: int = 0    # 서버에서 사라져 PC 기록에서 지운 앞으로의 일정
+    removed: int = 0    # 앞으로의 일정 중 이번에 취소되거나 서버에서 사라진 것
+    mine: int = 0       # 받은 범위 중 [내 일정]
+    reference: int = 0  # 받은 범위 중 [참고]
+    me_known: bool = True  # 내 주소·이름을 알아냈는지
     failed: int = 0     # 상세를 읽지 못한 일정 (목록 정보만 저장)
     total: int = 0      # PC에 기록된 전체 일정 수
 
@@ -104,6 +107,66 @@ def _event_from(ref: ews.CalendarRef, det: ews.CalendarDetail | None) -> dict:
     }
 
 
+# ---------------------------------------------------------------- 내 일정 / 참고
+
+MINE, REFERENCE = "내 일정", "참고"
+
+
+@dataclass
+class Me:
+    addresses: set
+    names: set
+    account: str = ""   # 'TOAMASINA\\아이디' 의 아이디
+
+    @property
+    def known(self) -> bool:
+        return bool(self.addresses or self.names or self.account)
+
+
+def _split_person(person: str) -> tuple[str, str]:
+    m = re.match(r"^\s*(.*?)\s*<([^<>]+)>\s*$", person or "")
+    if m:
+        return m.group(1).strip().strip('"').lower(), m.group(2).strip().lower()
+    text = (person or "").strip().lower()
+    return ("", text) if "@" in text else (text.strip('"'), "")
+
+
+def find_me(base_dir: str, username: str) -> Me:
+    """내 주소·이름: 로그인 아이디 + 보낸편지함 메일의 보낸사람."""
+    me = Me(set(), set())
+    user = (username or "").strip().lower()
+    if "@" in user:
+        me.addresses.add(user)
+    elif "\\" in user:
+        me.account = user.rsplit("\\", 1)[1]
+    for line in textcopy.my_sender_lines(base_dir):
+        name, addr = _split_person(line)
+        if addr and "@" in addr:
+            me.addresses.add(addr)
+            if name and name != addr:
+                me.names.add(name)
+    return me
+
+
+def _is_me(person: str, me: Me) -> bool:
+    name, addr = _split_person(person)
+    if addr and (addr in me.addresses or (me.account and addr.split("@")[0] == me.account)):
+        return True
+    return bool(name) and name in me.names
+
+
+def classify(ev: dict, me: Me) -> str:
+    """[내 일정]: 내가 만들었거나 참석자에 내 이름·주소가 직접 있음. 그 밖(그룹 주소로만 초대 등)은 [참고]."""
+    if ev.get("my_response") == "Organizer":
+        return MINE
+    attendees = list(ev.get("required") or []) + list(ev.get("optional") or [])
+    if not attendees and not ev.get("organizer") and not ev.get("detail_missing"):
+        return MINE  # 참석자 없는 개인 일정
+    if any(_is_me(p, me) for p in attendees) or _is_me(ev.get("organizer") or "", me):
+        return MINE
+    return REFERENCE
+
+
 # ---------------------------------------------------------------- 표시용
 
 def _local(iso: str) -> datetime | None:
@@ -148,8 +211,6 @@ _BUSY = {"Free": "한가함", "Tentative": "미정", "Busy": "바쁨", "OOF": "�
 
 def _status(ev: dict) -> str:
     parts = []
-    if ev["cancelled"]:
-        parts.append("취소됨")
     resp = _RESPONSE.get(ev["my_response"], ev["my_response"])
     if resp:
         parts.append("내 응답: " + resp)
@@ -163,8 +224,11 @@ def _status(ev: dict) -> str:
 
 
 def _title(ev: dict) -> str:
-    title = ev["subject"].strip() or "(제목 없음)"
-    return ("[취소] " + title) if ev["cancelled"] else title
+    return ev["subject"].strip() or "(제목 없음)"
+
+
+def _tag(ev: dict) -> str:
+    return "[%s]" % ev.get("_class", REFERENCE)
 
 
 def _sort_key(ev: dict):
@@ -186,7 +250,7 @@ def render_month(month: str, events: list[dict]) -> str:
         if d != day:
             day = d
             out += ["## %s" % (_day_label(d) if d else "날짜 모름"), ""]
-        out += ["### %s %s" % (_time_label(ev), _title(ev)), ""]
+        out += ["### %s %s %s" % (_tag(ev), _time_label(ev), _title(ev)), ""]
         if ev["location"]:
             out.append("- 장소: " + ev["location"])
         if ev["organizer"]:
@@ -211,7 +275,11 @@ def render_upcoming(events: list[dict], window_start: datetime, window_end: date
            "- 기간: %s ~ %s" % (_day_label(_to_local(window_start).date()),
                                _day_label(_to_local(window_end - timedelta(seconds=1)).date())),
            "- 받은 시각: %s" % _to_local(fetched_at).strftime("%Y-%m-%d %H:%M"),
-           "- 일정 수: %d" % len(events),
+           "- 일정 수: %d (내 일정 %d · 참고 %d)" % (
+               len(events), sum(1 for ev in events if ev.get("_class") == MINE),
+               sum(1 for ev in events if ev.get("_class") != MINE)),
+           "- [내 일정]: 내가 만들었거나 참석자에 내 이름이 직접 있는 일정. "
+           "[참고]: 그룹 주소로만 초대된 일정 등. 회사에서 취소된 일정은 뺐습니다.",
            "- 상세 내용(본문·참석자)은 같은 폴더의 YYYY-MM.md 파일에 있습니다.", ""]
     day = None
     for ev in sorted(events, key=_sort_key):
@@ -219,14 +287,14 @@ def render_upcoming(events: list[dict], window_start: datetime, window_end: date
         if d != day:
             day = d
             out += ["", "## %s" % (_day_label(d) if d else "날짜 모름")]
-        line = "- %s %s" % (_time_label(ev), _title(ev))
+        line = "- %s %s %s" % (_tag(ev), _time_label(ev), _title(ev))
         extra = []
         if ev["location"]:
             extra.append(ev["location"])
         if ev["organizer"]:
             extra.append("주최: " + ev["organizer"].split(" <")[0])
         resp = _RESPONSE.get(ev["my_response"], ev["my_response"])
-        if resp and not ev["cancelled"]:
+        if resp:
             extra.append(resp)
         if extra:
             line += " — " + " · ".join(extra)
@@ -258,30 +326,29 @@ def _fold(line: str) -> list[str]:
     return out
 
 
-def _description(ev: dict) -> str:
-    parts = []
-    if ev["organizer"]:
-        parts.append("주최자: " + ev["organizer"])
-    if ev["required"]:
-        parts.append("필수 참석자: " + "; ".join(ev["required"]))
-    if ev["optional"]:
-        parts.append("선택 참석자: " + "; ".join(ev["optional"]))
-    status = _status(ev)
-    if status:
-        parts.append("상태: " + status)
-    if ev["body"]:
-        parts.append("")
-        parts.append(ev["body"])
-    return "\n".join(parts)
+_URL = re.compile(r"\b(?:https?|tel|sips?|mailto|callto|msteams):\S+|\bwww\.\S+", re.I)
+_PHONE = re.compile(r"\+?\(?\d[\d\s().\-/]{6,}\d")
+
+
+def _scrub(text: str) -> str:
+    """링크(Teams 등)와 전화번호를 지운다."""
+    text = _URL.sub(" ", text or "")
+    text = _PHONE.sub(lambda m: m.group(0) if sum(c.isdigit() for c in m.group(0)) < 7
+                      or re.fullmatch(r"\d{4}-\d{2}-\d{2}", m.group(0).strip()) else " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" ;,-/|")
+    return text
 
 
 def render_ics(events: list[dict], stamp: datetime) -> str:
-    """일정 파일. 초대 메일로 오인되지 않도록 주최자·참석자는 설명에만 적는다."""
+    """구글 캘린더 등에 가져갈 일정 파일: [내 일정]만, 제목·시간·장소만.
+
+    참석자·본문·전화번호·Teams 링크는 넣지 않는다 (초대 메일로 오인되지도 않는다).
+    """
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//MailBackup//Calendar Export//KO",
              "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:" + _ics_text("회사 일정")]
     dtstamp = stamp.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     for ev in sorted(events, key=_sort_key):
-        if not ev["start"]:
+        if not ev["start"] or ev["cancelled"] or ev.get("_class") != MINE:
             continue
         lines += ["BEGIN:VEVENT", "UID:" + _ics_text(ev["uid"]), "DTSTAMP:" + dtstamp]
         if ev["all_day"]:
@@ -292,17 +359,10 @@ def render_ics(events: list[dict], stamp: datetime) -> str:
             lines.append("DTSTART:" + _from_iso(ev["start"]).strftime("%Y%m%dT%H%M%SZ"))
             if ev["end"]:
                 lines.append("DTEND:" + _from_iso(ev["end"]).strftime("%Y%m%dT%H%M%SZ"))
-        lines.append("SUMMARY:" + _ics_text(ev["subject"] or "(제목 없음)"))
-        if ev["location"]:
-            lines.append("LOCATION:" + _ics_text(ev["location"]))
-        desc = _description(ev)
-        if desc:
-            lines.append("DESCRIPTION:" + _ics_text(desc))
-        lines.append("STATUS:" + ("CANCELLED" if ev["cancelled"] else "CONFIRMED"))
-        if ev["busy"] == "Free":
-            lines.append("TRANSP:TRANSPARENT")
-        if ev["private"]:
-            lines.append("CLASS:PRIVATE")
+        lines.append("SUMMARY:" + _ics_text(_scrub(ev["subject"]) or "(제목 없음)"))
+        location = _scrub(ev["location"])
+        if location:
+            lines.append("LOCATION:" + _ics_text(location))
         lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
     folded = []
@@ -375,7 +435,6 @@ def run_calendar(client: ews.EwsClient, base_dir: str, weeks: int, on_progress=N
         if ev["detail_missing"]:
             res.failed += 1
         fetched[ev["uid"]] = ev
-    res.in_range = len(fetched)
 
     # 지난 일정은 남기고, 오늘 이후 일정은 서버 내용으로 바꾼다.
     state_dir = os.path.join(base_dir, "상태")
@@ -390,13 +449,17 @@ def run_calendar(client: ews.EwsClient, base_dir: str, weeks: int, on_progress=N
         if key in fetched:
             continue
         if (ev.get("start") or "") >= win_start_iso:
-            res.removed += 1  # 오늘 이후인데 서버에 없음 → 취소·삭제된 일정
+            if not ev.get("cancelled"):
+                res.removed += 1  # 오늘 이후인데 서버에 없음 → 삭제된 일정
             continue
         merged[key] = ev
     for key, ev in fetched.items():
         prev = old.get(key)
         if prev is None:
-            res.new += 1
+            if not ev["cancelled"]:
+                res.new += 1
+        elif ev["cancelled"] and not prev.get("cancelled"):
+            res.removed += 1  # 이번에 취소됨
         elif prev != ev:
             # 상세를 이번에 못 받았으면 지난번에 받은 상세를 그대로 둔다
             if ev["detail_missing"] and isinstance(prev, dict) and not prev.get("detail_missing"):
@@ -409,7 +472,18 @@ def run_calendar(client: ews.EwsClient, base_dir: str, weeks: int, on_progress=N
     # 쓰기
     out_dir = os.path.join(base_dir, OUT_DIR)
     os.makedirs(out_dir, exist_ok=True)
-    events = list(merged.values())
+    me = find_me(base_dir, getattr(client, "_username", ""))
+    res.me_known = me.known
+    events = []  # 회사에서 취소된 일정은 결과 파일에서 뺀다 (기록에는 남김)
+    for ev in merged.values():
+        if not ev.get("cancelled"):
+            events.append(dict(ev, _class=classify(ev, me)))
+    for key, ev in fetched.items():
+        if not ev["cancelled"]:
+            res.in_range += 1
+            if classify(merged[key], me) == MINE:
+                res.mine += 1
+    res.reference = res.in_range - res.mine
     _write(os.path.join(out_dir, ICS_FILE), render_ics(events, now))
     upcoming = [ev for ev in events if (ev["end"] or ev["start"]) > win_start_iso and ev["start"] < _iso(win_end)]
     _write(os.path.join(out_dir, UPCOMING_FILE), render_upcoming(upcoming, win_start, win_end, now))
@@ -427,6 +501,7 @@ def run_calendar(client: ews.EwsClient, base_dir: str, weeks: int, on_progress=N
                 pass
     _write(state_path, json.dumps({"version": 1, "events": merged}, ensure_ascii=False))
 
-    log.info("일정: 앞으로 %d주 %d개 (새로 %d, 바뀜 %d, 사라짐 %d, 상세 실패 %d), 전체 기록 %d개",
-             weeks, res.in_range, res.new, res.changed, res.removed, res.failed, res.total)
+    log.info("일정: 앞으로 %d주 %d개 (내 일정 %d, 참고 %d / 새로 %d, 바뀜 %d, 취소·삭제 %d, 상세 실패 %d), "
+             "전체 기록 %d개%s", weeks, res.in_range, res.mine, res.reference, res.new, res.changed,
+             res.removed, res.failed, res.total, "" if me.known else ", 내 주소 모름")
     return res

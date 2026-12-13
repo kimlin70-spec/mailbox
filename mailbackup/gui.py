@@ -449,12 +449,15 @@ class App:
                     reason += " (오류 이름: %s)" % cal.code
                 lines.append("일정: 받지 못했습니다. %s 메일 백업은 정상입니다." % reason)
             elif cal is not None:
-                msg = "일정: 앞으로 %d주 %s개 (새로 %s · 바뀜 %s · 취소·삭제 %s)" % (
-                    cal.weeks, format(cal.in_range, ","), format(cal.new, ","), format(cal.changed, ","),
-                    format(cal.removed, ","))
+                msg = "일정: 앞으로 %d주 %s개 (내 일정 %s · 참고 %s) · 새로 %s · 바뀜 %s · 취소·삭제 %s" % (
+                    cal.weeks, format(cal.in_range, ","), format(cal.mine, ","), format(cal.reference, ","),
+                    format(cal.new, ","), format(cal.changed, ","), format(cal.removed, ","))
                 if cal.failed:
                     msg += " · 상세 못 받음 %s개" % format(cal.failed, ",")
                 lines.append(msg)
+                if not cal.me_known:
+                    lines.append("내 메일 주소를 몰라 [내 일정] 구분이 부정확할 수 있습니다. "
+                                 "아이디를 메일 주소로 넣어 로그인해 주세요.")
             self.detail_var.set("\n".join(lines))
         elif kind == "stopped":
             self.status_var.set("중지했습니다. 다시 [백업 시작]을 누르면 이어서 받습니다.")
