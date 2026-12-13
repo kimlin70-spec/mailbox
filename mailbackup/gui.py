@@ -11,7 +11,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import __version__, backup, ews, store, textcopy
+from . import __version__, backup, ews, schedule, store, textcopy
 
 
 def friendly_error(exc: Exception) -> str:
@@ -94,6 +94,16 @@ class App:
         ttk.Label(opt, text="일 동안의 메일만 확인").pack(side="left")
         ttk.Label(optbox, text="체크를 풀면 메일함 전체를 확인합니다. 가끔은 전체로 실행해 주세요.",
                   foreground="#666").pack(anchor="w", pady=(2, 0))
+        cal_on, cal_weeks = store.load_calendar()
+        self.cal_var = tk.BooleanVar(value=cal_on)
+        self.weeks_var = tk.StringVar(value=str(cal_weeks))
+        cal = ttk.Frame(optbox)
+        cal.pack(anchor="w", pady=(8, 0))
+        self.cal_chk = ttk.Checkbutton(cal, text="일정도 받기: 오늘부터 앞으로", variable=self.cal_var)
+        self.cal_chk.pack(side="left")
+        self.weeks_spin = ttk.Spinbox(cal, from_=1, to=schedule.MAX_WEEKS, width=4, textvariable=self.weeks_var)
+        self.weeks_spin.pack(side="left", padx=4)
+        ttk.Label(cal, text="주").pack(side="left")
 
         btns = ttk.Frame(frm)
         btns.grid(row=6, column=0, columnspan=3, sticky="we", pady=(14, 8))
@@ -167,7 +177,8 @@ class App:
     def set_running(self, running: bool) -> None:
         self.running = running
         state = "disabled" if running else "normal"
-        for w in (self.user_entry, self.pass_entry, self.recent_chk, self.days_spin, self.start_btn,
+        for w in (self.user_entry, self.pass_entry, self.recent_chk, self.days_spin, self.cal_chk,
+                  self.weeks_spin, self.start_btn,
                   self.text_btn, self.dir_btn):
             w.configure(state=state)
         self.stop_btn.configure(state="normal" if running else "disabled")
@@ -200,6 +211,16 @@ class App:
                 messagebox.showinfo("메일 백업", "'최근 며칠'에는 1 이상의 숫자를 넣어 주세요.")
                 return
 
+        weeks = None
+        if self.cal_var.get():
+            try:
+                weeks = int(self.weeks_var.get())
+                if not 1 <= weeks <= schedule.MAX_WEEKS:
+                    raise ValueError
+            except ValueError:
+                messagebox.showinfo("메일 백업", "일정은 1~%d주 사이로 넣어 주세요." % schedule.MAX_WEEKS)
+                return
+
         if not self.confirm_cloud():
             return
         try:  # 다음 실행 때도 같은 선택으로 시작하도록 기억
@@ -207,6 +228,10 @@ class App:
                 store.save_settings(recent_only=True, recent_days=days)
             else:
                 store.save_settings(recent_only=False)
+            if weeks is not None:
+                store.save_settings(calendar_on=True, calendar_weeks=weeks)
+            else:
+                store.save_settings(calendar_on=False)
         except OSError:
             pass
         self.stop_event.clear()
@@ -214,10 +239,10 @@ class App:
         self.bar.start(15)
         self.detail_var.set("")
         self.set_running(True)
-        self.worker = threading.Thread(target=self.work, args=(username, password, days), daemon=True)
+        self.worker = threading.Thread(target=self.work, args=(username, password, days, weeks), daemon=True)
         self.worker.start()
 
-    def work(self, username: str, password: str, days: int | None) -> None:
+    def work(self, username: str, password: str, days: int | None, weeks: int | None) -> None:
         client = None
         lock = None
         try:
@@ -234,7 +259,18 @@ class App:
             except Exception as exc:  # 백업은 끝났고 텍스트 사본만 실패
                 logger.info("텍스트 사본 실패: %s", type(exc).__name__)
                 text = exc
-            self.events.put(("done", (prog, text)))
+            cal = None
+            if weeks:
+                try:  # 일정은 메일 백업과 따로: 실패해도 메일 백업 결과는 그대로
+                    cal = schedule.run_calendar(
+                        client, self.base_dir, weeks, stop_event=self.stop_event, logger=logger,
+                        on_progress=lambda stage: self.events.put(("cal", stage)))
+                except ews.Stopped:
+                    raise
+                except Exception as exc:
+                    logger.info("일정 받기 실패: %s %s", type(exc).__name__, getattr(exc, "code", ""))
+                    cal = exc
+            self.events.put(("done", (prog, text, cal)))
         except ews.Stopped:
             self.events.put(("stopped", None))
         except Exception as exc:  # 화면에 쉬운 말로 알려 준다
@@ -275,7 +311,7 @@ class App:
         try:
             lock = self.lock()
             logger = backup.setup_logging(self.base_dir)
-            self.events.put(("done", (None, self.make_text(logger))))
+            self.events.put(("done", (None, self.make_text(logger), None)))
         except ews.Stopped:
             self.events.put(("stopped", None))
         except Exception as exc:
@@ -331,6 +367,12 @@ class App:
                 elif kind == "text":
                     last_progress = None
                     self.show_text_progress(*data)
+                elif kind == "cal":
+                    last_progress = None
+                    if str(self.bar.cget("mode")) != "indeterminate":
+                        self.bar.configure(mode="indeterminate")
+                        self.bar.start(15)
+                    self.status_var.set("일정: " + data)
                 else:
                     if last_progress is not None:
                         self.show_progress(last_progress)
@@ -375,7 +417,7 @@ class App:
         self.set_running(False)
         self.pass_var.set("")  # 비밀번호는 작업이 끝나면 화면에서도 지운다
         if kind == "done":
-            p, t = data
+            p, t, cal = data
             self.bar.configure(maximum=1, value=1)
             lines = []
             if p is not None:
@@ -401,6 +443,18 @@ class App:
                 lines.append(msg)
                 if not t.csv_ok:
                     lines.append("대화목록.csv 를 저장하지 못했습니다. 엑셀에서 열려 있으면 닫고 다시 실행해 주세요.")
+            if isinstance(cal, Exception):
+                reason = friendly_error(cal).split("\n")[0]
+                if isinstance(cal, ews.EwsError):
+                    reason += " (오류 이름: %s)" % cal.code
+                lines.append("일정: 받지 못했습니다. %s 메일 백업은 정상입니다." % reason)
+            elif cal is not None:
+                msg = "일정: 앞으로 %d주 %s개 (새로 %s · 바뀜 %s · 취소·삭제 %s)" % (
+                    cal.weeks, format(cal.in_range, ","), format(cal.new, ","), format(cal.changed, ","),
+                    format(cal.removed, ","))
+                if cal.failed:
+                    msg += " · 상세 못 받음 %s개" % format(cal.failed, ",")
+                lines.append(msg)
             self.detail_var.set("\n".join(lines))
         elif kind == "stopped":
             self.status_var.set("중지했습니다. 다시 [백업 시작]을 누르면 이어서 받습니다.")

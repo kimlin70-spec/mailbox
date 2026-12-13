@@ -129,6 +129,15 @@ def save_base_dir(base_dir: str) -> None:
     save_settings(base_dir=base_dir)
 
 
+def load_calendar() -> tuple[bool, int]:
+    """('일정도 받기' 체크 여부, 앞으로 몇 주). 기본은 켜짐, 4주."""
+    data = load_settings()
+    weeks = data.get("calendar_weeks")
+    if not isinstance(weeks, int) or isinstance(weeks, bool) or not 1 <= weeks <= 26:
+        weeks = 4
+    return data.get("calendar_on") is not False, weeks
+
+
 def load_recent() -> tuple[bool, int]:
     """('최근 N일만' 체크 여부, 일수)"""
     data = load_settings()

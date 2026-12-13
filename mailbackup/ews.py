@@ -4,8 +4,8 @@
 서버에 보내는 요청은 아래 세 가지 "조회" 동작뿐이다.
 
   - FindFolder : 폴더 목록 조회
-  - FindItem   : 메일 목록 조회
-  - GetItem    : 메일 원본 가져오기
+  - FindItem   : 메일 목록 조회, 일정 목록 조회(CalendarView: 반복 일정을 날짜별로 펼쳐서 조회)
+  - GetItem    : 메일 원본 가져오기, 일정 상세 가져오기
 
 삭제·이동·수정·발송·읽음 표시 같은 쓰기 동작은 코드에 존재하지 않는다.
 (ALLOWED_OPERATIONS 밖의 요청은 보내기 전에 차단된다.)
@@ -17,8 +17,8 @@ import base64
 import re
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from xml.sax.saxutils import quoteattr
 
 import requests
@@ -79,6 +79,19 @@ class FolderRef:
 
 INBOX = FolderRef("distinguished", "inbox")
 SENT = FolderRef("distinguished", "sentitems")
+CALENDAR = FolderRef("distinguished", "calendar")
+
+# 일정 상세에서 읽는 항목. 뒤의 두 개는 서버 버전에 따라 없을 수 있어 실패하면 빼고 다시 읽는다.
+_CAL_FIELDS = (
+    "item:Subject", "item:Body", "item:Sensitivity",
+    "calendar:Start", "calendar:End", "calendar:IsAllDayEvent", "calendar:Location",
+    "calendar:Organizer", "calendar:RequiredAttendees", "calendar:OptionalAttendees",
+    "calendar:IsCancelled", "calendar:MyResponseType", "calendar:LegacyFreeBusyStatus",
+    "calendar:CalendarItemType",
+)
+_CAL_OPTIONAL_FIELDS = ("calendar:UID", "calendar:RecurrenceId")
+_SCHEMA_ERRORS = ("ErrorInvalidPropertyRequest", "ErrorSchemaValidation", "ErrorInvalidRequest",
+                  "ErrorInvalidSchemaVersionForMailboxVersion")
 
 
 @dataclass
@@ -97,6 +110,38 @@ class ItemInfo:
     received: datetime | None
     size: int
     message_id: str
+
+
+@dataclass
+class CalendarRef:
+    """일정 목록(CalendarView)의 한 줄. 반복 일정은 날짜마다 한 줄씩 나온다."""
+    item_id: str
+    subject: str
+    start: datetime | None
+    end: datetime | None
+    item_type: str
+
+
+@dataclass
+class CalendarDetail:
+    item_id: str
+    error: str = ""  # 성공이면 빈 문자열
+    uid: str = ""
+    recurrence_id: datetime | None = None
+    subject: str = ""
+    body: str = ""
+    start: datetime | None = None
+    end: datetime | None = None
+    all_day: bool = False
+    location: str = ""
+    organizer: str = ""
+    required: list[str] = field(default_factory=list)
+    optional: list[str] = field(default_factory=list)
+    cancelled: bool = False
+    my_response: str = ""
+    busy: str = ""
+    sensitivity: str = ""
+    item_type: str = ""
 
 
 @dataclass
@@ -363,6 +408,129 @@ class EwsClient:
             except ValueError:
                 results.append(MimeResult(item_id, None, "BadMimeContent"))
         return results
+
+    def calendar_view(self, start: datetime, end: datetime) -> list[CalendarRef]:
+        """start~end 사이의 일정 목록. 반복 일정은 날짜별로 펼쳐져 나온다. (읽기만 함)"""
+        body = (
+            '<m:FindItem Traversal="Shallow"><m:ItemShape>'
+            "<t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>"
+            '<t:FieldURI FieldURI="item:Subject"/>'
+            '<t:FieldURI FieldURI="calendar:Start"/>'
+            '<t:FieldURI FieldURI="calendar:End"/>'
+            '<t:FieldURI FieldURI="calendar:CalendarItemType"/>'
+            "</t:AdditionalProperties></m:ItemShape>"
+            '<m:CalendarView MaxEntriesReturned="1000" StartDate=%s EndDate=%s/>'
+            "<m:ParentFolderIds>%s</m:ParentFolderIds></m:FindItem>"
+            % (quoteattr(_utc(start)), quoteattr(_utc(end)), CALENDAR.xml())
+        )
+        root = self._call("FindItem", body)
+        msg = _single_message(root, "FindItemResponseMessage")
+        rf = msg.find(_M + "RootFolder")
+        container = rf.find(_T + "Items") if rf is not None else None
+        result = []
+        for el in (container if container is not None else []):
+            iid = el.find(_T + "ItemId")
+            if iid is None:
+                continue
+            result.append(CalendarRef(
+                item_id=iid.get("Id", ""),
+                subject=el.findtext(_T + "Subject") or "",
+                start=_parse_dt(el.findtext(_T + "Start")),
+                end=_parse_dt(el.findtext(_T + "End")),
+                item_type=el.findtext(_T + "CalendarItemType") or "",
+            ))
+        return result
+
+    def get_calendar_items(self, item_ids: list[str]) -> list[CalendarDetail]:
+        """일정 상세(본문·참석자·장소 등)를 가져온다. 일정은 바뀌지 않는다."""
+        # 옛 서버가 모르는 항목이 있으면 하나씩 빼고 다시 읽는다.
+        for extra in (_CAL_OPTIONAL_FIELDS, _CAL_OPTIONAL_FIELDS[:1]):
+            try:
+                return self._get_calendar_items(item_ids, _CAL_FIELDS + extra)
+            except EwsError as exc:
+                if exc.code not in _SCHEMA_ERRORS:
+                    raise
+        return self._get_calendar_items(item_ids, _CAL_FIELDS)
+
+    def _get_calendar_items(self, item_ids: list[str], fields) -> list[CalendarDetail]:
+        ids = "".join("<t:ItemId Id=%s/>" % quoteattr(i) for i in item_ids)
+        props = "".join('<t:FieldURI FieldURI="%s"/>' % f for f in fields)
+        body = (
+            "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>"
+            "<t:BodyType>Text</t:BodyType>"
+            "<t:AdditionalProperties>%s</t:AdditionalProperties></m:ItemShape>"
+            "<m:ItemIds>%s</m:ItemIds></m:GetItem>" % (props, ids)
+        )
+        root = self._call("GetItem", body)
+        messages = root.findall(".//" + _M + "GetItemResponseMessage")
+        if len(messages) == 1 and len(item_ids) > 1 and messages[0].get("ResponseClass") == "Error":
+            code = messages[0].findtext(_M + "ResponseCode") or "Error"
+            if code in _SCHEMA_ERRORS:
+                raise EwsError(code)
+        results = []
+        for idx, item_id in enumerate(item_ids):
+            if idx >= len(messages):
+                results.append(CalendarDetail(item_id, error="NoResponse"))
+                continue
+            msg = messages[idx]
+            if msg.get("ResponseClass") == "Error":
+                code = msg.findtext(_M + "ResponseCode") or "Error"
+                if code in _SCHEMA_ERRORS:
+                    raise EwsError(code)
+                results.append(CalendarDetail(item_id, error=code))
+                continue
+            el = msg.find(".//" + _T + "CalendarItem")
+            if el is None:
+                results.append(CalendarDetail(item_id, error="NotCalendarItem"))
+                continue
+            results.append(CalendarDetail(
+                item_id=item_id,
+                uid=(el.findtext(_T + "UID") or "").strip(),
+                recurrence_id=_parse_dt(el.findtext(_T + "RecurrenceId")),
+                subject=el.findtext(_T + "Subject") or "",
+                body=el.findtext(_T + "Body") or "",
+                start=_parse_dt(el.findtext(_T + "Start")),
+                end=_parse_dt(el.findtext(_T + "End")),
+                all_day=(el.findtext(_T + "IsAllDayEvent") or "").strip().lower() == "true",
+                location=el.findtext(_T + "Location") or "",
+                organizer=_person(el.find(_T + "Organizer/" + _T + "Mailbox")),
+                required=_attendees(el.find(_T + "RequiredAttendees")),
+                optional=_attendees(el.find(_T + "OptionalAttendees")),
+                cancelled=(el.findtext(_T + "IsCancelled") or "").strip().lower() == "true",
+                my_response=el.findtext(_T + "MyResponseType") or "",
+                busy=el.findtext(_T + "LegacyFreeBusyStatus") or "",
+                sensitivity=el.findtext(_T + "Sensitivity") or "",
+                item_type=el.findtext(_T + "CalendarItemType") or "",
+            ))
+        return results
+
+
+def _utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _person(mailbox) -> str:
+    """'이름 <주소>' (내부 주소가 메일 주소 형식이 아니면 이름만)."""
+    if mailbox is None:
+        return ""
+    name = (mailbox.findtext(_T + "Name") or "").strip()
+    addr = (mailbox.findtext(_T + "EmailAddress") or "").strip()
+    if "@" not in addr:
+        addr = ""
+    if name and addr and name.lower() != addr.lower():
+        return "%s <%s>" % (name, addr)
+    return name or addr
+
+
+def _attendees(container) -> list[str]:
+    if container is None:
+        return []
+    result = []
+    for att in container.findall(_T + "Attendee"):
+        who = _person(att.find(_T + "Mailbox"))
+        if who:
+            result.append(who)
+    return result
 
 
 _BAD_REF = re.compile(

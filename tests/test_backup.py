@@ -304,3 +304,15 @@ def test_settings_remember_folder_and_recent_days(monkeypatch, tmp_path):
     assert set(__import__("json").loads(text)) == {"base_dir", "recent_only", "recent_days"}
     store.save_settings(recent_days=999999)
     assert store.load_recent() == (False, 7)       # 이상한 값은 무시
+
+
+def test_calendar_setting_defaults_and_memory(monkeypatch, tmp_path):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert store.load_calendar() == (True, 4)        # 처음에는 켜짐, 4주
+    store.save_settings(calendar_on=False)
+    assert store.load_calendar() == (False, 4)
+    store.save_settings(calendar_on=True, calendar_weeks=8)
+    assert store.load_calendar() == (True, 8)
+    store.save_settings(calendar_weeks=99)
+    assert store.load_calendar() == (True, 4)        # 범위 밖 값은 무시
+    assert store.load_recent() == (False, 7)          # 메일 쪽 설정은 그대로
